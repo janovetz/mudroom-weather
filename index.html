@@ -69,7 +69,7 @@
   /* ---------- header ---------- */
   header { display: flex; align-items: center; gap: 16px; }
   .place { font-size: 1.1rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .status { font-size: 0.72rem; color: var(--faint); white-space: nowrap; }
+  .status { font-size: 0.72rem; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .status.stale { color: var(--warn); }
   .clock { margin-left: auto; text-align: right; line-height: 1.1; }
   .clock .time { font-size: 1.5rem; font-weight: 300; letter-spacing: -0.02em; }
@@ -79,6 +79,18 @@
   .icon-btn.on { color: #04121e; background: var(--accent); box-shadow: none; }
   .icon-btn[hidden] { display: none; }
   .speak-btn { color: var(--accent); }
+
+  /* ---------- stale forecast: banner, and everything derived from the forecast greyed out ---------- */
+  .stale-banner {
+    display: block; width: 100%; text-align: left; font-size: 0.85rem; line-height: 1.4;
+    border-radius: 12px; padding: 9px 14px;
+    background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+    border-left: 5px solid var(--warn);
+  }
+  .stale-banner[hidden] { display: none; }
+  .stale-banner b { font-weight: 650; color: var(--warn); margin-right: 6px; }
+  .stale-banner span { color: var(--muted); }
+  body.wx-stale .now > :not(.nws), body.wx-stale .forecast, body.wx-stale #radar-now { opacity: 0.35; filter: grayscale(1); }
 
   /* ---------- alerts ---------- */
   .alerts:empty { display: none; }
@@ -97,7 +109,7 @@
 
   /* ---------- main: conditions 1/3, radar 2/3 ---------- */
   .main { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--gap); min-height: 0; }
-  header, .alerts, .forecast { flex: none; }
+  header, .stale-banner, .alerts, .forecast { flex: none; }
   .card { background: var(--panel); border: 1px solid var(--edge); border-radius: var(--radius); padding: 18px 20px; min-height: 0; }
 
   .now { display: flex; flex-direction: column; gap: 1rem; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }   /* scroll when a short screen can't fit it all */
@@ -322,7 +334,7 @@
   .hint { font-size: 0.75rem; color: var(--faint); line-height: 1.4; }
   .hint a { color: var(--accent); }
 
-  .loading { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); background: var(--bg); z-index: 1000; text-align: center; padding: 24px; }
+  .loading { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); background: var(--bg); z-index: 2000; text-align: center; padding: 24px; }   /* above Leaflet's controls (1000) */
   .loading[hidden] { display: none; }
 
   /* ---------- portrait tablets & phones: stack and scroll ---------- */
@@ -373,6 +385,7 @@
     </button>
   </header>
 
+  <button class="stale-banner" id="stale" hidden></button>
   <div class="alerts" id="alerts"></div>
 
   <div class="main">
@@ -642,6 +655,7 @@ const state = {
   wx: null,
   air: null,                       // {aqi, pm25}
   lastOk: 0,
+  wxErr: null,                     // {code, detail} while forecast fetches are failing
   isUS: false,
 };
 
@@ -749,8 +763,10 @@ function setLocation(loc) {
     render();
   } else {
     state.wx = null;
+    state.lastOk = 0;
     $("loading").hidden = false;
   }
+  state.wxErr = null;
   const text = store.get("nwsText", null);
   $("nws").innerHTML = text?.key === cacheKey() ? text.html : "";
 
@@ -780,9 +796,23 @@ function geolocate() {
 
 /* ================= fetching ================= */
 async function getJSON(url, opts) {
-  const res = await fetch(url, opts);
-  if (!res.ok) throw new Error(`${res.status} ${url}`);
+  const res = await fetch(url, { signal: AbortSignal.timeout(20e3), ...opts });   // a stalled request fails (and retries) instead of hanging
+  if (!res.ok) {
+    const err = Object.assign(new Error(`${res.status} ${url}`), { status: res.status });
+    try { err.reason = (await res.json()).reason; } catch {}   // Open-Meteo explains errors as { error, reason }
+    throw err;
+  }
   return res.json();
+}
+
+// Why a fetch failed, short for the header and long for the banner. A blocked request, a DNS failure and
+// an HTTP error the server sent without CORS headers all look the same to the page: a TypeError.
+function whyFailed(e, host) {
+  if (e.status) return { code: `HTTP ${e.status}`, detail: `${host} answered HTTP ${e.status}${e.reason ? ": " + e.reason : ""}` };
+  if (e.name === "TimeoutError") return { code: "timed out", detail: `${host} didn't answer within 20 seconds` };
+  if (e instanceof SyntaxError) return { code: "bad response", detail: `${host} sent a response that isn't valid JSON` };
+  if (!navigator.onLine) return { code: "no network", detail: "this device has no network connection" };
+  return { code: "can't connect", detail: `couldn't reach ${host} (server down, blocked by a DNS/ad filter, or rate-limited)` };
 }
 const nws = (path) => getJSON("https://api.weather.gov" + path, { headers: { Accept: "application/geo+json" } });
 
@@ -795,18 +825,22 @@ async function loadWeather() {
     "&hourly=temperature_2m,apparent_temperature,precipitation_probability,precipitation,snowfall,snow_depth,weather_code,is_day,uv_index,wind_speed_10m,wind_gusts_10m,soil_temperature_0cm&past_hours=13&forecast_hours=48" +
     "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max" +
     "&timezone=auto&timeformat=unixtime&forecast_days=16" + U().qs;
-  try {
-    const wx = await getJSON(url);
-    if (key !== cacheKey()) return;   // location/units changed while in flight
-    state.wx = wx;
-    state.lastOk = Date.now();
-    store.set("cache", { key, at: state.lastOk, wx });
-    render();
-  } catch (e) {
+  let wx;
+  try { wx = await getJSON(url); } catch (e) {
     console.warn(e);
-    weatherRetry = setTimeout(loadWeather, 60e3);   // retry sooner while offline
+    if (key !== cacheKey()) return;
+    state.wxErr = whyFailed(e, "api.open-meteo.com");
+    weatherRetry = setTimeout(loadWeather, 60e3);   // retry sooner while failing
+    updateStatus();
+    return;
   }
+  if (key !== cacheKey()) return;   // location/units changed while in flight
+  state.wx = wx;
+  state.lastOk = Date.now();
+  state.wxErr = null;
+  store.set("cache", { key, at: state.lastOk, wx });
   updateStatus();
+  render();
 }
 
 async function loadAlerts() {
@@ -1415,6 +1449,8 @@ function spokenSummary() {
   const parts = [`${r(c.temperature_2m)} ${state.units === "us" ? "Fahrenheit" : "Celsius"} and ${wxInfo(c.weather_code).label.toLowerCase()}` +
     (Math.abs(c.apparent_temperature - c.temperature_2m) >= 3 ? `, feels like ${r(c.apparent_temperature)}.` : ".") +
     ` High ${r(d.temperature_2m_max[ti])}, low ${r(d.temperature_2m_min[ti])}.`];
+  if (document.body.classList.contains("wx-stale"))   // say so first: everything after this is from an old forecast
+    parts.unshift(`Warning: the forecast hasn't updated since ${fmt({ hour: "numeric", minute: "2-digit" }).format(state.lastOk)}, so this may be out of date.`);
 
   const alerts = [...document.querySelectorAll("#alerts .alert b")].map((b) => b.textContent);
   if (alerts.length) parts.push(`Alert${alerts.length > 1 ? "s" : ""}: ${list(alerts)}.`);
@@ -1760,14 +1796,32 @@ function tickClock() {
   if (rc) rc.textContent = time;
 }
 
+const ago = (mins) => mins < 1 ? "just now" : mins < 90 ? `${r(mins)} min ago` : mins < 2880 ? `${r(mins / 60)} hr ago` : `${r(mins / 1440)} days ago`;
+
+// The header says how fresh the forecast is. Past 20 minutes (two missed refreshes) what's on screen no longer
+// describes now, so a banner says so and everything drawn from the forecast is greyed out.
 function updateStatus() {
-  const el = $("status");
-  if (!state.lastOk) { el.textContent = "Connecting…"; return; }
-  const mins = r((Date.now() - state.lastOk) / 60e3);
-  const stale = mins > 20;
-  el.classList.toggle("stale", stale);
-  el.textContent = stale ? `Offline · updated ${mins} min ago` : `Updated ${mins < 1 ? "just now" : mins + " min ago"}`;
+  const el = $("status"), err = state.wxErr, banner = $("stale");
+  const mins = state.lastOk ? (Date.now() - state.lastOk) / 60e3 : 0;
+  const stale = state.wx && mins > 20;
+  document.body.classList.toggle("wx-stale", !!stale);
+  el.classList.toggle("stale", !!(stale || (err && !state.wx)));
+  banner.hidden = !stale;
+
+  if (!state.wx) {
+    el.textContent = err ? `Forecast unavailable · ${err.code}` : "Connecting…";
+    $("loading").textContent = err ? `Can't load the forecast: ${err.detail}. Retrying every minute…` : "Loading weather…";
+    return;
+  }
+  el.textContent = stale ? `Forecast out of date · ${err ? err.code : "refreshing…"}`
+    : `Updated ${ago(mins)}${err ? " · retrying" : ""}`;
+  if (stale) {
+    const at = fmt({ weekday: "short", hour: "numeric", minute: "2-digit" }).format(state.lastOk);
+    banner.innerHTML = `<b>Forecast out of date</b>Last updated ${esc(at)} (${ago(mins)}). Conditions, what to wear, walk times and the forecast describe then, not now.` +
+      ` <span>${err ? esc(cap(err.detail)) + ". Retrying every minute; tap to retry now." : "Refreshing…"}</span>`;
+  }
 }
+$("stale").onclick = () => { loadWeather(); $("stale").querySelector("span").textContent = "Retrying…"; };
 
 let undimUntil = 0;
 function applyDim() {

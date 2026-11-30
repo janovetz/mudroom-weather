@@ -192,7 +192,7 @@ A short summary of the next 18 hours. Each item appears only when it applies:
 
 The 🔊 button in the header reads a short summary using the browser's built-in speech (no network service). Tap again to stop. The button is hidden if the browser has no speech support.
 
-The summary contains, in order:
+If the forecast is [out of date](#refresh-and-offline-behavior), the summary starts with a warning giving the time of the last update. Then it contains, in order:
 
 1. Temperature (with units), sky, feels-like when it differs by 3° or more, today's high and low
 2. Names of active NWS alerts
@@ -267,7 +267,28 @@ The About box shows the first time the page opens on a device and stays until it
 | What to wear, heads-up, walk dial, Hi-Viz, dimming | Every minute |
 | Whole page | Reload every 12 hours |
 
-On load, the page draws immediately from the last saved forecast, then refreshes in the background. The header shows **Updated N min ago**; after 20 minutes without a successful update it turns orange and reads **Offline**. Returning to the page after it's been hidden (e.g. reopening the home-screen app, whose timers the OS pauses in the background) immediately redraws everything for the current time from the data on hand, then refreshes anything that's out of date.
+On load, the page draws immediately from the last saved forecast, then refreshes in the background. Every request times out after 20 seconds, so a stalled request is retried instead of hanging.
+
+The header shows how fresh the Open-Meteo forecast is. Radar, alerts, the NWS text and air quality come from other servers, so they can be current while the forecast is not.
+
+| Header | Meaning |
+|---|---|
+| **Updated N min ago** | Last forecast fetch succeeded |
+| **Updated N min ago · retrying** | The latest fetch failed; the data on screen is still under 20 minutes old |
+| **Forecast out of date · *reason*** (orange) | No successful fetch for over 20 minutes |
+| **Forecast unavailable · *reason*** | No forecast has loaded yet for this location; the loading screen gives the full reason |
+
+When the forecast is out of date, an orange banner under the header gives the time of the last update and the full reason, and everything drawn from the forecast (current conditions, what to wear, the walk dial, heads-up, stats and the forecast strip) is greyed out. Tap the banner to retry immediately. Reasons:
+
+| Reason | Cause |
+|---|---|
+| `HTTP 429`, `HTTP 5xx`, … | Open-Meteo answered with an error. The banner includes Open-Meteo's own explanation when it sends one (e.g. a request limit). |
+| `timed out` | No answer within 20 seconds |
+| `no network` | The device reports no network connection |
+| `can't connect` | The request never reached Open-Meteo or its reply was unreadable: server down, DNS or ad-blocker filtering `api.open-meteo.com`, or an error sent without CORS headers (which browsers hide from the page) |
+| `bad response` | The reply wasn't valid JSON |
+
+Returning to the page after it's been hidden (e.g. reopening the home-screen app, whose timers the OS pauses in the background) immediately redraws everything for the current time from the data on hand, then refreshes anything that's out of date.
 
 ---
 
